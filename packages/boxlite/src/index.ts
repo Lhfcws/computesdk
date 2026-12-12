@@ -10,7 +10,7 @@
  * status-polling fallback for servers that predate sync exec.
  */
 
-import { defineProvider, escapeShellArg } from '@computesdk/provider';
+import { defineProvider, escapeShellArg, isUnifiedVolumeMounts, resolveVolumeRef, withVolumeSettle } from '@computesdk/provider';
 
 import type {
   CommandResult,
@@ -178,6 +178,18 @@ async function boxesRoot(auth: BoxLiteAuth): Promise<string> {
   return `/v1${prefix ? `/${prefix}` : ''}/boxes`;
 }
 
+async function volumesRoot(auth: BoxLiteAuth): Promise<string> {
+  const prefix = await resolvePrefix(auth);
+  return `/v1${prefix ? `/${prefix}` : ''}/volumes`;
+}
+
+async function checkpointsRoot(auth: BoxLiteAuth): Promise<string> {
+  const prefix = await resolvePrefix(auth);
+  return `/v1${prefix ? `/${prefix}` : ''}/checkpoints`;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 function boxPath(root: string, boxId: string, sub = ''): string {
   return `${root}/${encodeURIComponent(boxId)}${sub}`;
 }
@@ -289,6 +301,13 @@ export function instanceStatus(status: string): InstanceInfo['status'] {
 
 /** Maps ComputeSDK's create options onto the body of POST /boxes. */
 export function createBody(config: ResolvedConfig, options: CreateInstanceOptions = {}): Record<string, unknown> {
+  // Booting from a checkpoint: the API refuses every field except `name`
+  // alongside `checkpoint_id`, so nothing else may leak into the body.
+  if (options.snapshotId) {
+    const body: Record<string, unknown> = { checkpoint_id: options.snapshotId };
+    if (options.name) body.name = options.name;
+    return body;
+  }
   const native = options as CreateInstanceOptions & { cpus?: number; memory_mib?: number };
   const body: Record<string, unknown> = {};
   const image = options.image ?? options.templateId ?? (options.runtime === 'python' ? 'python:3.11-slim' : config.image);
@@ -297,6 +316,17 @@ export function createBody(config: ResolvedConfig, options: CreateInstanceOption
   body.cpus = Math.min(16, Math.max(0.125, cpus));
   const memory = native.memory_mib ?? options.memoryMiB ?? options.memMiB ?? options.memory ?? config.memoryMib;
   body.memory_mib = Math.max(128, Math.round(memory));
+  // Unified volume mounts → BoxLite's typed mounts. The REST server treats a
+  // bind source as its own filesystem, so only `type=volume` mounts cross the
+  // wire; legacy `volumes` bodies are never emitted alongside typed mounts.
+  const unifiedMounts = options.volumes !== undefined && isUnifiedVolumeMounts(options.volumes) ? options.volumes : undefined;
+  if (unifiedMounts) {
+    body.mounts = unifiedMounts.map((m: any) => ({
+      type: 'volume',
+      source: resolveVolumeRef(m.volume).name ?? resolveVolumeRef(m.volume).id,
+      target: m.mountPath,
+    }));
+  }
   if (options.envs && Object.keys(options.envs).length > 0) body.env = options.envs;
   if (options.name) body.name = options.name;
   // BoxLite auto-stops idle boxes after 900 s by default and auto-resumes them
@@ -608,6 +638,97 @@ export const boxlite = defineProvider<BoxLiteSandbox, BoxLiteConfig>({
         remove: async (sandbox: BoxLiteSandbox, path: string): Promise<void> => {
           await mustSucceed(sandbox, `rm -rf ${shellPath(path)}`, `remove ${path}`);
         },
+      },
+
+    },
+
+    snapshot: {
+      // Disk checkpoint of a stopped box: an org-level archive that survives
+      // source deletion, so create({ snapshotId }) boots a fresh box from it
+      // (the "snapshot artifact -> new box" semantics). The source box is
+      // stopped (not destroyed) by this flow and stays resumable.
+      capabilities: { scope: 'rootfs', memory: false, destroysSource: false },
+      create: async (config: BoxLiteConfig, instanceId: string, options?: { name?: string; metadata?: Record<string, any> }) => {
+        const auth = resolveConfig(config);
+        const root = await boxesRoot(auth);
+        // Disk capture requires a stopped and idle source box.
+        const stopData = await request<BoxLiteBox>(auth, 'POST', boxPath(root, instanceId, '/stop'));
+        if (!stopData) throw new Error(`BoxLite box ${instanceId} not found`);
+        const name = options?.name ?? `boxlite-${Date.now()}`;
+        const created = await request<{ id: string; state: string }>(
+          auth,
+          'POST',
+          await checkpointsRoot(auth),
+          { source_box_id: instanceId, name, kind: 'disk' },
+        );
+        if (!created?.id) throw new Error('BoxLite API returned no checkpoint on create');
+        // Wait for the archive to reach `ready` so callers can boot from it.
+        const deadline = Date.now() + 120_000;
+        let checkpoint = created;
+        while (checkpoint.state !== 'ready' && Date.now() < deadline) {
+          if (checkpoint.state === 'failed') throw new Error(`BoxLite checkpoint ${checkpoint.id} failed`);
+          await sleep(2000);
+          checkpoint = (await request<{ id: string; state: string }>(
+            auth,
+            'GET',
+            `${await checkpointsRoot(auth)}/${checkpoint.id}`,
+          )) ?? checkpoint;
+        }
+        if (checkpoint.state !== 'ready') throw new Error(`BoxLite checkpoint ${checkpoint.id} did not become ready within 120s`);
+        return {
+          id: checkpoint.id,
+          provider: 'boxlite' as const,
+          createdAt: new Date(),
+          metadata: { name, source_box_id: instanceId, ...(options?.metadata ?? {}) },
+        };
+      },
+      list: async (config: BoxLiteConfig) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ checkpoints?: Array<{ id: string; name?: string; source_box_id?: string; created_at?: string }> }>(
+          auth,
+          'GET',
+          await checkpointsRoot(auth),
+        );
+        return (data?.checkpoints ?? []).map((c) => ({
+          id: c.id,
+          provider: 'boxlite' as const,
+          createdAt: c.created_at ? new Date(c.created_at) : new Date(),
+          metadata: { name: c.name, source_box_id: c.source_box_id },
+        }));
+      },
+      delete: async (config: BoxLiteConfig, snapshotId: string) => {
+        const auth = resolveConfig(config);
+        await request<unknown>(auth, 'DELETE', `${await checkpointsRoot(auth)}/${snapshotId}`);
+      },
+    },
+
+    volume: {
+      create: async (config: BoxLiteConfig, options: { name?: string }) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ id: string; name: string }>(
+          auth,
+          'POST',
+          await volumesRoot(auth),
+          options?.name ? { name: options.name } : {},
+        );
+        if (!data?.id) throw new Error('BoxLite API returned no volume on create');
+        return { id: data.id, name: data.name, native: data };
+      },
+      get: async (config: BoxLiteConfig, volumeIdOrName: string) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ id: string; name: string } | null>(auth, 'GET', `${await volumesRoot(auth)}/${volumeIdOrName}`);
+        return data ? { id: data.id, name: data.name, native: data } : null;
+      },
+      list: async (config: BoxLiteConfig) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ volumes?: Array<{ id: string; name: string }> }>(auth, 'GET', await volumesRoot(auth));
+        return (data?.volumes ?? []).map((v) => ({ id: v.id, name: v.name, native: v }));
+      },
+      delete: async (config: BoxLiteConfig, volumeIdOrName: string) => {
+        const auth = resolveConfig(config);
+        const path = `${await volumesRoot(auth)}/${volumeIdOrName}`;
+        // An already-deleting or missing volume counts as removed (REST contract).
+        await withVolumeSettle(() => request<unknown>(auth, 'DELETE', path));
       },
     },
   },
