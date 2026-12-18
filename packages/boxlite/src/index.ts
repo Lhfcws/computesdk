@@ -10,7 +10,7 @@
  * status-polling fallback for servers that predate sync exec.
  */
 
-import { defineProvider, escapeShellArg } from '@computesdk/provider';
+import { defineProvider, escapeShellArg, isUnifiedVolumeMounts, resolveVolumeRef, withVolumeSettle } from '@computesdk/provider';
 
 import type {
   CommandResult,
@@ -65,6 +65,8 @@ export interface BoxLiteSandbox {
   prefix: string;
   /** Default command timeout in milliseconds. */
   timeoutMs: number;
+  /** W3C trace-id threading this box's lifecycle (create → exec → pause/stop). */
+  traceId: string;
 }
 
 const DEFAULT_BASE_URL = 'https://api.boxlite.ai';
@@ -88,6 +90,8 @@ const ERROR_STATUSES = new Set(['failed', 'unknown']);
 interface BoxLiteAuth {
   apiKey: string;
   baseUrl: string;
+  /** W3C trace-id to reuse across requests of one logical unit (a box lifecycle, one API call). */
+  traceId?: string;
 }
 
 interface ResolvedConfig extends BoxLiteAuth {
@@ -116,6 +120,9 @@ export function resolveConfig(config: BoxLiteConfig): ResolvedConfig {
   return {
     apiKey,
     baseUrl,
+    // One trace id per API call; toSandbox carries it onto the sandbox so all
+    // subsequent box operations (exec/pause/stop) continue the same trace.
+    traceId: randomHex(32),
     cpus: config.cpus ?? DEFAULT_CPUS,
     memoryMib: Math.max(128, Math.round(config.memoryMib ?? DEFAULT_MEMORY_MIB)),
     image: config.image ?? DEFAULT_IMAGE,
@@ -135,10 +142,21 @@ async function resolvePrefix(auth: BoxLiteAuth): Promise<string> {
   if (cached) return cached;
 
   const flight = (async () => {
+    const traceId = randomHex(32);
+    const spanId = randomHex(16);
+    const started = Date.now();
     const res = await fetch(`${auth.baseUrl}/v1/me`, {
-      headers: { Authorization: `Bearer ${auth.apiKey}`, 'User-Agent': 'computesdk-boxlite' },
+      headers: {
+        Authorization: `Bearer ${auth.apiKey}`,
+        'User-Agent': 'computesdk-boxlite',
+        traceparent: `00-${traceId}-${spanId}-01`,
+      },
     });
     const text = await res.text();
+    emitTraceLog({
+      trace_id: traceId, span_id: spanId, cloud_trace_id: cloudTraceId(res.headers),
+      method: 'GET', path: '/v1/me', status: res.status, dur_ms: Date.now() - started,
+    });
     if (!res.ok) {
       throw new Error(`BoxLite API error (${res.status}) on GET /v1/me: ${errorMessage(text, res.statusText)}`);
     }
@@ -167,12 +185,53 @@ async function boxesRoot(auth: BoxLiteAuth): Promise<string> {
   return `/v1${prefix ? `/${prefix}` : ''}/boxes`;
 }
 
+async function volumesRoot(auth: BoxLiteAuth): Promise<string> {
+  const prefix = await resolvePrefix(auth);
+  return `/v1${prefix ? `/${prefix}` : ''}/volumes`;
+}
+
+async function checkpointsRoot(auth: BoxLiteAuth): Promise<string> {
+  const prefix = await resolvePrefix(auth);
+  return `/v1${prefix ? `/${prefix}` : ''}/checkpoints`;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 function boxPath(root: string, boxId: string, sub = ''): string {
   return `${root}/${encodeURIComponent(boxId)}${sub}`;
 }
 
-function errorMessage(text: string, fallback: string): string {
-  const trimmed = text.trim();
+// Observability: every REST request carries a W3C traceparent (reused across one
+// box lifecycle so stage-side OTel spans chain under the same trace id) and the
+// response's x-cloud-trace-context (LB/Cloud-Trace layer id) is captured into a
+// structured stderr log line. Gated by BOXLITE_TRACE_LOG=0; on by default
+// because this build exists for benchmark probing.
+const TRACE_HEX = '0123456789abcdef';
+
+function randomHex(len: number): string {
+  let out = '';
+  for (let i = 0; i < len; i++) out += TRACE_HEX[(Math.random() * 16) | 0];
+  return out;
+}
+
+function emitTraceLog(entry: Record<string, unknown>): void {
+  if (process.env.BOXLITE_TRACE_LOG === '0') return;
+  try {
+    process.stderr?.write(
+      `${JSON.stringify({ ts: new Date().toISOString(), level: 'trace', ...entry })}\n`,
+    );
+  } catch {
+    // Logging must never break a benchmark request.
+  }
+}
+
+function cloudTraceId(headers: Headers): string | undefined {
+  const raw = headers.get('x-cloud-trace-context');
+  if (!raw) return undefined;
+  return raw.split(';')[0].split('/')[0] || undefined;
+}
+
+function errorMessage(text: string, fallback: string): string {  const trimmed = text.trim();
   if (!trimmed) return fallback;
   try {
     const parsed = JSON.parse(trimmed) as { message?: string; error?: string };
@@ -190,14 +249,36 @@ async function request<T>(
   body?: unknown,
   query = '',
 ): Promise<T | null> {
-  const headers: Record<string, string> = { Authorization: `Bearer ${auth.apiKey}`, 'User-Agent': 'computesdk-boxlite' };
+  const traceId = auth.traceId ?? randomHex(32);
+  const spanId = randomHex(16);
+  const started = Date.now();
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${auth.apiKey}`,
+    'User-Agent': 'computesdk-boxlite',
+    traceparent: `00-${traceId}-${spanId}-01`,
+  };
   let payload: string | undefined;
   if (body !== undefined) {
     payload = JSON.stringify(body);
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(`${auth.baseUrl}${path}${query}`, { method, headers, body: payload });
+  let res: Response;
+  try {
+    res = await fetch(`${auth.baseUrl}${path}${query}`, { method, headers, body: payload });
+  } catch (e) {
+    emitTraceLog({
+      trace_id: traceId, span_id: spanId, method, path, query: query || undefined,
+      status: 'network_error', dur_ms: Date.now() - started,
+      box_id: (auth as { id?: string }).id, error: e instanceof Error ? e.message : String(e),
+    });
+    throw e;
+  }
   const text = await res.text();
+  emitTraceLog({
+    trace_id: traceId, span_id: spanId, cloud_trace_id: cloudTraceId(res.headers),
+    method, path, query: query || undefined, status: res.status, dur_ms: Date.now() - started,
+    box_id: (auth as { id?: string }).id,
+  });
   if (res.status === 404) return null;
   if (!res.ok) {
     throw new Error(`BoxLite API error (${res.status}) on ${method} ${path}: ${errorMessage(text, res.statusText)}`);
@@ -211,12 +292,24 @@ async function execRequest(
   body: Record<string, unknown>,
 ): Promise<{ status: number; sync: BoxLiteSyncExec | null; async: BoxLiteExecution | null; message?: string }> {
   const root = await boxesRoot(sandbox);
+  const spanId = randomHex(16);
+  const started = Date.now();
   const res = await fetch(`${sandbox.baseUrl}${boxPath(root, sandbox.id, '/exec')}`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${sandbox.apiKey}`, 'Content-Type': 'application/json', 'User-Agent': 'computesdk-boxlite' },
+    headers: {
+      Authorization: `Bearer ${sandbox.apiKey}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'computesdk-boxlite',
+      traceparent: `00-${sandbox.traceId}-${spanId}-01`,
+    },
     body: JSON.stringify(body),
   });
   const text = await res.text();
+  emitTraceLog({
+    trace_id: sandbox.traceId, span_id: spanId, cloud_trace_id: cloudTraceId(res.headers),
+    method: 'POST', path: boxPath(root, sandbox.id, '/exec'), status: res.status,
+    dur_ms: Date.now() - started, box_id: sandbox.id,
+  });
   if (res.status === 404) throw new Error(`BoxLite box ${sandbox.id} not found`);
   if (!res.ok) {
     return { status: res.status, sync: null, async: null, message: errorMessage(text, res.statusText) };
@@ -267,7 +360,7 @@ function timeoutSeconds(ms: number): number {
 }
 
 function toSandbox(auth: ResolvedConfig & { prefix: string }, data: BoxLiteBox): BoxLiteSandbox {
-  return { id: data.box_id, data, apiKey: auth.apiKey, baseUrl: auth.baseUrl, prefix: auth.prefix, timeoutMs: auth.timeoutMs };
+  return { id: data.box_id, data, apiKey: auth.apiKey, baseUrl: auth.baseUrl, prefix: auth.prefix, timeoutMs: auth.timeoutMs, traceId: auth.traceId ?? randomHex(32) };
 }
 
 export function instanceStatus(status: string): InstanceInfo['status'] {
@@ -278,6 +371,13 @@ export function instanceStatus(status: string): InstanceInfo['status'] {
 
 /** Maps ComputeSDK's create options onto the body of POST /boxes. */
 export function createBody(config: ResolvedConfig, options: CreateInstanceOptions = {}): Record<string, unknown> {
+  // Booting from a checkpoint: the API refuses every field except `name`
+  // alongside `checkpoint_id`, so nothing else may leak into the body.
+  if (options.snapshotId) {
+    const body: Record<string, unknown> = { checkpoint_id: options.snapshotId };
+    if (options.name) body.name = options.name;
+    return body;
+  }
   const native = options as CreateInstanceOptions & { cpus?: number; memory_mib?: number };
   const body: Record<string, unknown> = {};
   const image = options.image ?? options.templateId ?? (options.runtime === 'python' ? 'python:3.11-slim' : config.image);
@@ -286,6 +386,17 @@ export function createBody(config: ResolvedConfig, options: CreateInstanceOption
   body.cpus = Math.min(16, Math.max(0.125, cpus));
   const memory = native.memory_mib ?? options.memoryMiB ?? options.memMiB ?? options.memory ?? config.memoryMib;
   body.memory_mib = Math.max(128, Math.round(memory));
+  // Unified volume mounts → BoxLite's typed mounts. The REST server treats a
+  // bind source as its own filesystem, so only `type=volume` mounts cross the
+  // wire; legacy `volumes` bodies are never emitted alongside typed mounts.
+  const unifiedMounts = options.volumes !== undefined && isUnifiedVolumeMounts(options.volumes) ? options.volumes : undefined;
+  if (unifiedMounts) {
+    body.mounts = unifiedMounts.map((m: any) => ({
+      type: 'volume',
+      source: resolveVolumeRef(m.volume).name ?? resolveVolumeRef(m.volume).id,
+      target: m.mountPath,
+    }));
+  }
   if (options.envs && Object.keys(options.envs).length > 0) body.env = options.envs;
   if (options.name) body.name = options.name;
   // BoxLite auto-stops idle boxes after 900 s by default and auto-resumes them
@@ -497,13 +608,46 @@ export const boxlite = defineProvider<BoxLiteSandbox, BoxLiteConfig>({
       // not survive; a paused box also restarts lazily on its next exec.
       pause: async (sandbox: BoxLiteSandbox): Promise<void> => {
         const root = await boxesRoot(sandbox);
+        // A freshly created box is still provisioning and /stop answers 409
+        // ("Box is not started") until first boot lands; wait for running.
+        // A box that is already stopped is already paused — nothing to do.
+        const readyDeadline = Date.now() + 60_000;
+        for (;;) {
+          const box = await request<BoxLiteBox>(sandbox, 'GET', boxPath(root, sandbox.id));
+          const st = (box as { status?: string } | null)?.status;
+          if (!box || st === 'running' || st === 'started') break;
+          if (st === 'stopped' || st === 'idle') return;
+          if (Date.now() >= readyDeadline) break;
+          await new Promise((r) => setTimeout(r, 300));
+        }
         const data = await request<BoxLiteBox>(sandbox, 'POST', boxPath(root, sandbox.id, '/stop'));
         if (!data) throw new Error(`BoxLite box ${sandbox.id} not found`);
+        // The stop is asynchronous: /start on a still-stopping box answers 409
+        // "Box is not started". Settle to stopped before pause returns so the
+        // caller's resume lands on a stopped box and pauseMs reflects real time.
+        const stopDeadline = Date.now() + 30_000;
+        for (;;) {
+          const box = await request<BoxLiteBox>(sandbox, 'GET', boxPath(root, sandbox.id));
+          const st = (box as { status?: string } | null)?.status;
+          if (st === 'stopped' || st === 'idle' || !box) return;
+          if (Date.now() >= stopDeadline) return;
+          await new Promise((r) => setTimeout(r, 300));
+        }
       },
       resume: async (sandbox: BoxLiteSandbox): Promise<void> => {
         const root = await boxesRoot(sandbox);
         const data = await request<BoxLiteBox>(sandbox, 'POST', boxPath(root, sandbox.id, '/start'));
         if (!data) throw new Error(`BoxLite box ${sandbox.id} not found`);
+        // /start is asynchronous; wait until the box is actually running so the
+        // caller's resume time reflects time-to-usable, not time-to-accepted.
+        const readyDeadline = Date.now() + 60_000;
+        for (;;) {
+          const box = await request<BoxLiteBox>(sandbox, 'GET', boxPath(root, sandbox.id));
+          const st = (box as { status?: string } | null)?.status;
+          if (!box || st === 'running' || st === 'started') return;
+          if (Date.now() >= readyDeadline) return;
+          await new Promise((r) => setTimeout(r, 300));
+        }
       },
       pauseCapabilities: boxlitePauseCapabilities,
       lifetime: boxliteLifetime,
@@ -515,8 +659,28 @@ export const boxlite = defineProvider<BoxLiteSandbox, BoxLiteConfig>({
       // commands through sync exec.
       filesystem: {
         readFile: async (sandbox: BoxLiteSandbox, path: string): Promise<string> => {
-          const result = await mustSucceed(sandbox, `base64 ${shellPath(path)}`, `read ${path}`, { failOnTruncate: true, failOnFallback: true });
-          return Buffer.from(result.stdout, 'base64').toString('utf8');
+          // BoxLite exec caps captured output at 10 MiB per stream (base64
+          // inflates 4/3, so one read covers ~7.5 MiB raw). Larger files are
+          // read in 6 MiB slices — a multiple of 3, so the base64 pieces
+          // concatenate into the exact full encoding.
+          const sizeProbe = await mustSucceed(sandbox, `wc -c < ${shellPath(path)}`, `size ${path}`, {});
+          const total = Number.parseInt(sizeProbe.stdout.trim(), 10);
+          const SLICE = 6 * 1024 * 1024;
+          if (!Number.isFinite(total) || total <= 7 * 1024 * 1024) {
+            const result = await mustSucceed(sandbox, `base64 ${shellPath(path)}`, `read ${path}`, { failOnTruncate: true, failOnFallback: true });
+            return Buffer.from(result.stdout, 'base64').toString('utf8');
+          }
+          let encoded = '';
+          for (let offset = 1; offset <= total; offset += SLICE) {
+            const piece = await mustSucceed(
+              sandbox,
+              `tail -c +${offset} ${shellPath(path)} | head -c ${SLICE} | base64`,
+              `read ${path} @${offset}`,
+              { failOnTruncate: true },
+            );
+            encoded += piece.stdout.trim();
+          }
+          return Buffer.from(encoded, 'base64').toString('utf8');
         },
 
         writeFile: async (sandbox: BoxLiteSandbox, path: string, content: string): Promise<void> => {
@@ -591,6 +755,108 @@ export const boxlite = defineProvider<BoxLiteSandbox, BoxLiteConfig>({
         remove: async (sandbox: BoxLiteSandbox, path: string): Promise<void> => {
           await mustSucceed(sandbox, `rm -rf ${shellPath(path)}`, `remove ${path}`);
         },
+      },
+
+    },
+
+    snapshot: {
+      // Disk checkpoint of a stopped box: an org-level archive that survives
+      // source deletion, so create({ snapshotId }) boots a fresh box from it
+      // (the "snapshot artifact -> new box" semantics). The source box is
+      // stopped (not destroyed) by this flow and stays resumable.
+      capabilities: { scope: 'rootfs', memory: false, destroysSource: false },
+      create: async (config: BoxLiteConfig, instanceId: string, options?: { name?: string; metadata?: Record<string, any> }) => {
+        const auth = resolveConfig(config);
+        const root = await boxesRoot(auth);
+        // Disk capture requires a stopped and idle source box.
+        const stopData = await request<BoxLiteBox>(auth, 'POST', boxPath(root, instanceId, '/stop'));
+        if (!stopData) throw new Error(`BoxLite box ${instanceId} not found`);
+        // The API accepts the stop asynchronously (source status stays
+        // "stopping" for a moment) and rejects checkpoints with 409 until the
+        // source is idle and stopped — wait for the state to settle first.
+        const settleDeadline = Date.now() + 30_000;
+        for (;;) {
+          const box = await request<BoxLiteBox>(auth, 'GET', boxPath(root, instanceId));
+          const st = (box as { status?: string } | null)?.status;
+          if (st === 'stopped' || st === 'idle' || !box) break;
+          if (Date.now() >= settleDeadline) break; // proceed; a still-unsettled state surfaces as the API's own 409
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        const name = options?.name ?? `boxlite-${Date.now()}`;
+        const created = await request<{ id: string; state: string }>(
+          auth,
+          'POST',
+          await checkpointsRoot(auth),
+          { source_box_id: instanceId, name, kind: 'disk' },
+        );
+        if (!created?.id) throw new Error('BoxLite API returned no checkpoint on create');
+        // Wait for the archive to reach `ready` so callers can boot from it.
+        const deadline = Date.now() + 120_000;
+        let checkpoint = created;
+        while (checkpoint.state !== 'ready' && Date.now() < deadline) {
+          if (checkpoint.state === 'failed') throw new Error(`BoxLite checkpoint ${checkpoint.id} failed`);
+          await sleep(2000);
+          checkpoint = (await request<{ id: string; state: string }>(
+            auth,
+            'GET',
+            `${await checkpointsRoot(auth)}/${checkpoint.id}`,
+          )) ?? checkpoint;
+        }
+        if (checkpoint.state !== 'ready') throw new Error(`BoxLite checkpoint ${checkpoint.id} did not become ready within 120s`);
+        return {
+          id: checkpoint.id,
+          provider: 'boxlite' as const,
+          createdAt: new Date(),
+          metadata: { name, source_box_id: instanceId, ...(options?.metadata ?? {}) },
+        };
+      },
+      list: async (config: BoxLiteConfig) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ checkpoints?: Array<{ id: string; name?: string; source_box_id?: string; created_at?: string }> }>(
+          auth,
+          'GET',
+          await checkpointsRoot(auth),
+        );
+        return (data?.checkpoints ?? []).map((c) => ({
+          id: c.id,
+          provider: 'boxlite' as const,
+          createdAt: c.created_at ? new Date(c.created_at) : new Date(),
+          metadata: { name: c.name, source_box_id: c.source_box_id },
+        }));
+      },
+      delete: async (config: BoxLiteConfig, snapshotId: string) => {
+        const auth = resolveConfig(config);
+        await request<unknown>(auth, 'DELETE', `${await checkpointsRoot(auth)}/${snapshotId}`);
+      },
+    },
+
+    volume: {
+      create: async (config: BoxLiteConfig, options: { name?: string }) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ id: string; name: string }>(
+          auth,
+          'POST',
+          await volumesRoot(auth),
+          options?.name ? { name: options.name } : {},
+        );
+        if (!data?.id) throw new Error('BoxLite API returned no volume on create');
+        return { id: data.id, name: data.name, native: data };
+      },
+      get: async (config: BoxLiteConfig, volumeIdOrName: string) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ id: string; name: string } | null>(auth, 'GET', `${await volumesRoot(auth)}/${volumeIdOrName}`);
+        return data ? { id: data.id, name: data.name, native: data } : null;
+      },
+      list: async (config: BoxLiteConfig) => {
+        const auth = resolveConfig(config);
+        const data = await request<{ volumes?: Array<{ id: string; name: string }> }>(auth, 'GET', await volumesRoot(auth));
+        return (data?.volumes ?? []).map((v) => ({ id: v.id, name: v.name, native: v }));
+      },
+      delete: async (config: BoxLiteConfig, volumeIdOrName: string) => {
+        const auth = resolveConfig(config);
+        const path = `${await volumesRoot(auth)}/${volumeIdOrName}`;
+        // An already-deleting or missing volume counts as removed (REST contract).
+        await withVolumeSettle(() => request<unknown>(auth, 'DELETE', path));
       },
     },
   },
