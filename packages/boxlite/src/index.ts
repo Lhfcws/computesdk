@@ -13,7 +13,6 @@
 import { defineProvider, escapeShellArg, isUnifiedVolumeMounts, resolveVolumeRef, withVolumeSettle } from '@computesdk/provider';
 
 import { preconnect, requestHttp2 } from './http2';
-import { getWorkerIOPool } from './io-worker';
 
 import type {
   CommandResult,
@@ -92,17 +91,6 @@ const ERROR_STATUSES = new Set(['failed', 'unknown']);
 
 const IN_TEST = typeof process === 'undefined' || process.env?.VITEST != null || process.env?.NODE_ENV === 'test';
 
-/**
- * Optional worker-thread pool size for HTTP/2 IO (2-8). Each worker runs its
- * own event loop, so TLS framing and response parsing for a same-tick burst
- * parallelise across cores instead of queueing on the main loop. Off unless
- * BOXLITE_IO_THREADS is set.
- */
-const IO_THREADS = (() => {
-  const n = Number(process.env?.BOXLITE_IO_THREADS);
-  return Number.isInteger(n) && n >= 2 && n <= 8 ? n : 0;
-})();
-
 // Transport: shared HTTP/2 session pool over node:http2 (same pattern as the
 // kedge provider's transport). Sessions carry concurrent streams, so a small
 // pool absorbs a 100-create burst — the undici h2 path serialises non-idempotent
@@ -131,12 +119,6 @@ function preconnectOrigin(url: string): void {
   try {
     const u = new URL(url);
     if (u.username || u.password || u.search || u.hash) return;
-    if (IO_THREADS > 0) {
-      // Workers dial their h2 sessions on creation, so creating the pool here
-      // is the warmup; the main thread keeps no sessions of its own.
-      getWorkerIOPool(u.origin, IO_THREADS);
-      return;
-    }
     if (!preconnected.has(u.origin)) {
       preconnected.add(u.origin);
       preconnect(h2, u.origin);
@@ -159,26 +141,6 @@ async function doFetch(url: string, init: { method?: string; headers?: Record<st
     return globalThis.fetch(url, init as RequestInit) as unknown as Promise<HttpResponse>;
   }
   const u = new URL(url);
-  if (IO_THREADS > 0) {
-    const pool = getWorkerIOPool(u.origin, IO_THREADS);
-    if (pool) {
-      const selected = pool.select();
-      const send = selected instanceof Promise ? await selected : selected;
-      if (send) {
-        const res = await send(u.pathname + u.search, init.method ?? 'GET', init.headers ?? {}, init.body);
-        if (res) {
-          const raw = res;
-          return {
-            status: raw.status,
-            statusText: raw.statusText,
-            ok: raw.ok,
-            text: async () => raw.text,
-            headers: raw.headers,
-          };
-        }
-      }
-    }
-  }
   const res = await requestHttp2(h2!, u.origin, u.pathname + u.search, init.method ?? 'GET', init.headers ?? {}, init.body);
   if (res) {
     const raw = res;

@@ -14,8 +14,6 @@ export interface RawHttpResponse {
   ok: boolean;
   text: string;
   headers: { get(name: string): string | null };
-  /** Wire-serializable form of the response headers (worker-thread replies). */
-  headersRecord?: Record<string, string>;
 }
 
 interface H2Entry {
@@ -175,7 +173,6 @@ function readResponse(stream: ClientHttp2Stream, body?: Uint8Array): Promise<Raw
       responseHeaders = {};
       for (const [k, v] of Object.entries(h)) responseHeaders[k] = Array.isArray(v) ? String(v[0]) : String(v);
     });
-
     stream.on('data', (c: Buffer | string) => {
       if (typeof c === 'string') text += c;
       else if (bufs) bufs.push(c);
@@ -195,7 +192,6 @@ function readResponse(stream: ClientHttp2Stream, body?: Uint8Array): Promise<Raw
         ok: status >= 200 && status < 300,
         text: out,
         headers: { get: (name: string) => responseHeaders?.[name.toLowerCase()] ?? null },
-        headersRecord: responseHeaders,
       });
     });
     if (body !== undefined) stream.end(body);

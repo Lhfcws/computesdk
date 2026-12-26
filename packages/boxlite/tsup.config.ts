@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsup'
 
 export default defineConfig({
-  entry: ['src/index.ts', 'src/metadata.ts', 'src/io-worker.ts'],
+  entry: ['src/index.ts', 'src/metadata.ts'],
   format: ['cjs', 'esm'],
   dts: true,
   splitting: false,
