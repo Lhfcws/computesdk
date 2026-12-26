@@ -10,9 +10,9 @@
  * status-polling fallback for servers that predate sync exec.
  */
 
-import { Agent, fetch as undiciFetch } from 'undici';
-
 import { defineProvider, escapeShellArg, isUnifiedVolumeMounts, resolveVolumeRef, withVolumeSettle } from '@computesdk/provider';
+
+import { preconnect, requestHttp2 } from './http2';
 
 import type {
   CommandResult,
@@ -91,27 +91,41 @@ const ERROR_STATUSES = new Set(['failed', 'unknown']);
 
 const IN_TEST = typeof process === 'undefined' || process.env?.VITEST != null || process.env?.NODE_ENV === 'test';
 
-/** Sessions in the shared pool; a burst spreads across all of them. */
-const POOL_CONNECTIONS = 100;
+// Transport: shared HTTP/2 session pool over node:http2 (same pattern as the
+// kedge provider's transport). Sessions carry concurrent streams, so a small
+// pool absorbs a 100-create burst — the undici h2 path serialises non-idempotent
+// requests to one in-flight POST per session and, when connections < burst
+// concurrency, drops server responses and hangs callers until its 300s headers
+// timeout (undici@7.30.5, reproduced in isolation). Fallbacks to globalThis.fetch
+// (HTTP/1.1): no node:http2, non-HTTPS base URL, proxy env, BOXLITE_H2=0, or a
+// fetch stub installed after import (test runs).
+const NATIVE_FETCH = globalThis.fetch;
+type Http2 = typeof import('node:http2');
+const h2: Http2 | undefined = typeof process !== 'undefined' && process.versions?.node
+  ? (process.getBuiltinModule?.('node:http2') as Http2 | undefined)
+  : undefined;
 
-// Transport: one shared undici Agent for every request. With allowH2, undici
-// 7.x runs a single in-flight non-idempotent request per session (POST does
-// not multiplex across streams), so POOL_CONNECTIONS must be >= the largest
-// expected burst: when connections < concurrent requests, the client resets
-// its own streams after the server has answered and callers hang until
-// undici's 300s headers timeout (undici@7.30.5 behaviour, reproduced in
-// isolation). Idempotent requests may share a session.
-let agent: Agent | undefined;
-function httpAgent(): Agent {
-  agent ??= new Agent({
-    // BOXLITE_H2=0 pins HTTP/1.1 (the fully-mature path) if h2 ever misbehaves;
-    // otherwise ALPN negotiation degrades to HTTP/1.1 automatically per connection.
-    allowH2: process.env?.BOXLITE_H2 !== '0',
-    connections: POOL_CONNECTIONS,
-    keepAliveTimeout: 120_000,
-    keepAliveMaxTimeout: 600_000,
-  });
-  return agent;
+function shouldUseHttp2(url: string): boolean {
+  if (!h2 || !url.startsWith('https://') || NATIVE_FETCH !== globalThis.fetch) return false;
+  const env = process.env;
+  // Leave proxy routing to fetch.
+  return env?.BOXLITE_H2 !== '0' &&
+    !(env?.https_proxy || env?.HTTPS_PROXY || env?.http_proxy || env?.HTTP_PROXY || env?.all_proxy || env?.ALL_PROXY);
+}
+
+const preconnected = new Set<string>();
+function preconnectOrigin(url: string): void {
+  if (!h2 || !shouldUseHttp2(url)) return;
+  try {
+    const u = new URL(url);
+    if (u.username || u.password || u.search || u.hash) return;
+    if (!preconnected.has(u.origin)) {
+      preconnected.add(u.origin);
+      preconnect(h2, u.origin);
+    }
+  } catch {
+    // Configuration and connection errors belong to the first real request.
+  }
 }
 
 interface HttpResponse {
@@ -122,34 +136,18 @@ interface HttpResponse {
   headers: { get(name: string): string | null };
 }
 
-function doFetch(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }): Promise<HttpResponse> {
-  // Tests stub globalThis.fetch; keep them on it. Real runs use the shared
-  // agent so every request rides the warmed HTTP/2 session.
-  if (IN_TEST) {
+async function doFetch(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }): Promise<HttpResponse> {
+  if (IN_TEST || !shouldUseHttp2(url)) {
     return globalThis.fetch(url, init as RequestInit) as unknown as Promise<HttpResponse>;
   }
-  return undiciFetch(url, { ...init, dispatcher: httpAgent() }) as unknown as Promise<HttpResponse>;
+  const u = new URL(url);
+  const res = await requestHttp2(h2!, u.origin, u.pathname + u.search, init.method ?? 'GET', init.headers ?? {}, init.body);
+  if (res) return res as unknown as HttpResponse;
+  // Origin negotiated away from h2 — fall through to fetch for this request.
+  return globalThis.fetch(url, init as RequestInit) as unknown as Promise<HttpResponse>;
 }
 
-const preconnects = new Map<string, Promise<void>>();
-/**
- * Warm the full pool for a base URL: one throwaway request per pool session,
- * in parallel, so DNS + TCP + TLS + ALPN for every session completes here
- * instead of inside a measured burst (a cold half-pool serialises handshakes
- * across the first wave of creates). Import time fires it for the default
- * deployment; callers with a custom base URL get the same in resolveConfig.
- */
-function preconnect(baseUrl: string): Promise<void> {
-  const existing = preconnects.get(baseUrl);
-  if (existing) return existing;
-  const warmups = Array.from({ length: POOL_CONNECTIONS }, () =>
-    doFetch(`${baseUrl}/`, { method: 'GET' }).catch(() => undefined), // transport warmup only; responses unused
-  );
-  const flight = Promise.all(warmups).then(() => undefined);
-  preconnects.set(baseUrl, flight);
-  return flight;
-}
-if (!IN_TEST && typeof fetch === 'function') void preconnect(DEFAULT_BASE_URL);
+if (!IN_TEST && typeof NATIVE_FETCH === 'function') preconnectOrigin(DEFAULT_BASE_URL);
 
 interface BoxLiteAuth {
   apiKey: string;
@@ -181,9 +179,9 @@ export function resolveConfig(config: BoxLiteConfig): ResolvedConfig {
     );
   }
   const baseUrl = (config.baseUrl || env?.BOXLITE_API_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
-  // Non-blocking: warms the shared HTTP/2 session for a (possibly custom) base
-  // URL. The import-time preconnect already covers the default deployment.
-  if (!IN_TEST) void preconnect(baseUrl);
+  // Warms the shared h2 session pool for a (possibly custom) base URL; the
+  // import-time preconnect already covered the default deployment.
+  preconnectOrigin(baseUrl);
   return {
     apiKey,
     baseUrl,

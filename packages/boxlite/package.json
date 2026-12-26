@@ -43,8 +43,7 @@
   ],
   "dependencies": {
     "@computesdk/provider": "workspace:*",
-    "computesdk": "workspace:*",
-    "undici": "^7.30.5"
+    "computesdk": "workspace:*"
   },
   "devDependencies": {
     "@computesdk/test-utils": "workspace:*",
