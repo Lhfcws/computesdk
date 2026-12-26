@@ -142,7 +142,16 @@ async function doFetch(url: string, init: { method?: string; headers?: Record<st
   }
   const u = new URL(url);
   const res = await requestHttp2(h2!, u.origin, u.pathname + u.search, init.method ?? 'GET', init.headers ?? {}, init.body);
-  if (res) return res as unknown as HttpResponse;
+  if (res) {
+    const raw = res;
+    return {
+      status: raw.status,
+      statusText: raw.statusText,
+      ok: raw.ok,
+      text: async () => raw.text,
+      headers: raw.headers,
+    };
+  }
   // Origin negotiated away from h2 — fall through to fetch for this request.
   return globalThis.fetch(url, init as RequestInit) as unknown as Promise<HttpResponse>;
 }
