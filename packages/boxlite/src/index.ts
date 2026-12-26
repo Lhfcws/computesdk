@@ -94,11 +94,13 @@ const IN_TEST = typeof process === 'undefined' || process.env?.VITEST != null ||
 /** Sessions in the shared pool; a burst spreads across all of them. */
 const POOL_CONNECTIONS = 100;
 
-// Transport: one shared undici Agent for every request. HTTP/2 multiplexes a
-// burst of creates over a single warm session instead of opening N cold TLS
-// connections inside the measured window (measured at concurrency 100: cold
-// TLS serialisation added ~240ms per create against ~0.6ms RTT). `connections`
-// only matters if a deployment negotiates HTTP/1.1.
+// Transport: one shared undici Agent for every request. With allowH2, undici
+// 7.x runs a single in-flight non-idempotent request per session (POST does
+// not multiplex across streams), so POOL_CONNECTIONS must be >= the largest
+// expected burst: when connections < concurrent requests, the client resets
+// its own streams after the server has answered and callers hang until
+// undici's 300s headers timeout (undici@7.30.5 behaviour, reproduced in
+// isolation). Idempotent requests may share a session.
 let agent: Agent | undefined;
 function httpAgent(): Agent {
   agent ??= new Agent({
@@ -291,10 +293,8 @@ function boxPath(root: string, boxId: string, sub = ''): string {
 // Observability: each response's x-cloud-trace-context (LB/Cloud-Trace layer
 // trace id — the same id Cloud Run request logs carry) is captured into
 // structured stderr log lines, off by default — set BOXLITE_TRACE_LOG=1 to
-// enable. Outbound traceparent is deliberately not sent: the server keeps its
-// own trace context and merely echoes ours back, which would shadow the
-// service-side id in the response header. trace_id/span_id in the log lines
-// stay client-side labels for local ordering.
+// enable. trace_id/span_id in the log lines are client-side labels for local
+// ordering.
 const TRACE_HEX = '0123456789abcdef';
 
 function randomHex(len: number): string {
